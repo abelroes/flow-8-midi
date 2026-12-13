@@ -1631,6 +1631,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "uuid",
+ "windows 0.61.3",
  "winresource",
 ]
 

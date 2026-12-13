@@ -39,6 +39,23 @@ name = "analyze_names"
 path = "src/bin/analyze_names.rs"
 required-features = ["dev-tools"]
 
+[[bin]]
+name = "ble_pair"
+path = "src/bin/ble_pair.rs"
+required-features = ["dev-tools"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
+    "Foundation",
+    "Win32_Devices_Bluetooth",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+] }
+
 [features]
 dev-tools = []
 

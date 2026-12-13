@@ -2,8 +2,20 @@
 pub mod logger;
 #[path = "../service/midi.rs"]
 pub mod midi;
-#[path = "../service/ble.rs"]
-pub mod ble;
+pub mod model {
+    #[path = "../../model/scale.rs"]
+    pub mod scale;
+}
+pub mod service {
+    #[path = "../../service/ble.rs"]
+    pub mod ble;
+    #[path = "../../service/ble_protocol.rs"]
+    pub mod ble_protocol;
+    #[cfg(windows)]
+    #[path = "../../service/ble_win32.rs"]
+    pub mod ble_win32;
+}
+use service::ble;
 
 use std::fs;
 use std::path::PathBuf;
@@ -163,9 +175,10 @@ fn connect_midi_input() -> mpsc::Receiver<Vec<u8>> {
 fn connect_ble() -> ble::BleConnection {
     println!("Connecting BLE...");
     let (status_tx, status_rx) = mpsc::channel();
-    let (snapshot_tx, _snapshot_rx) = mpsc::channel();
+    // BLE notifications are not needed here: calibration reads the SysEx dump.
+    let (packet_tx, _packet_rx) = mpsc::channel();
 
-    let handle = std::thread::spawn(move || ble::connect_flow8_ble(status_tx, snapshot_tx));
+    let handle = std::thread::spawn(move || ble::connect_flow8_ble(status_tx, packet_tx));
 
     while let Ok(status) = status_rx.recv() {
         println!("  BLE: {}", status);

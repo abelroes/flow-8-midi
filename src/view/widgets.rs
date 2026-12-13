@@ -1,7 +1,7 @@
-use crate::model::message::InterfaceMessage;
+use crate::model::{flow8::Meters, message::InterfaceMessage};
 use iced::{
-    widget::{container, row, slider, text, tooltip, vertical_slider, Row},
-    Center, Element,
+    widget::{container, progress_bar, row, slider, text, tooltip, vertical_slider, Row},
+    Background, Border, Center, Element,
 };
 use std::ops::RangeInclusive;
 
@@ -72,6 +72,53 @@ where
     )
     .gap(4)
     .into()
+}
+
+// ── Level meters ──────────────────────────────────────────────────────
+
+const METER_WIDTH: f32 = 6.0;
+/// Fader-law positions: ~191 = 0 dBFS, 160 ≈ -5 dBFS.
+const METER_CLIP: u8 = 191;
+/// 16 = -60 dBFS; anything below is shown as silence.
+const METER_FLOOR: u8 = 16;
+const METER_HOT: u8 = 160;
+const METER_GREEN: iced::Color = iced::Color::from_rgb(0.2, 0.8, 0.35);
+const METER_YELLOW: iced::Color = iced::Color::from_rgb(0.95, 0.75, 0.15);
+const METER_RED: iced::Color = iced::Color::from_rgb(0.95, 0.25, 0.2);
+const METER_BACKGROUND: iced::Color = iced::Color::from_rgba(0.5, 0.5, 0.5, 0.18);
+
+/// Vertical meter bars for the given meter slots (one per audio channel). The bar
+/// shows the current level; its colour follows the recent peak.
+pub fn meter_bars<'a>(meters: &Meters, slots: &[usize], height: f32) -> Element<'a, InterfaceMessage> {
+    let bars: Vec<Element<'a, InterfaceMessage>> = slots
+        .iter()
+        .map(|&slot| {
+            // Hide the input noise floor (idle inputs read about -85…-64 dBFS).
+            let level = match meters.level(slot) {
+                v if v < METER_FLOOR => 0,
+                v => v,
+            };
+            let peak = meters.peak(slot);
+            let color = if peak >= METER_CLIP {
+                METER_RED
+            } else if peak >= METER_HOT {
+                METER_YELLOW
+            } else {
+                METER_GREEN
+            };
+            progress_bar(0.0..=255.0, level as f32)
+                .vertical()
+                .length(height)
+                .girth(METER_WIDTH)
+                .style(move |_theme| progress_bar::Style {
+                    background: Background::Color(METER_BACKGROUND),
+                    bar: Background::Color(color),
+                    border: Border::default().rounded(1),
+                })
+                .into()
+        })
+        .collect();
+    Row::with_children(bars).spacing(2).into()
 }
 
 // ── CC → display value conversions ────────────────────────────────────

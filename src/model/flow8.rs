@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::Theme;
 use midir::{MidiInputConnection, MidiOutputConnection};
@@ -11,6 +11,7 @@ use super::channels::{
 };
 use super::page::Page;
 use crate::service::ble::{BleConnection, BleStatus};
+use crate::service::ble_protocol::{Reassembler, METER_SLOTS};
 #[cfg(any(debug_assertions, feature = "dev-tools"))]
 use crate::service::sysex_calibration::CalibrationState;
 
@@ -87,11 +88,77 @@ pub struct FLOW8Controller {
     pub sync_interval: SyncInterval,
     pub last_sync_time: Option<Instant>,
     pub snapshot_names: Vec<Option<String>>,
-    pub snapshot_names_receiver: Option<mpsc::Receiver<Vec<Option<String>>>>,
+    /// Raw BLE notification packets from the connection thread.
+    pub ble_packet_receiver: Option<mpsc::Receiver<Vec<u8>>>,
+    pub ble_reassembler: Reassembler,
+    /// Arrival time of the last BLE notification (None = none since connecting).
+    pub ble_last_packet: Option<Instant>,
+    pub ble_last_meter_request: Option<Instant>,
+    /// Last parameter change made in this app; mixer echoes are ignored briefly after it.
+    pub last_local_edit: Option<Instant>,
+    pub meters: Meters,
+    /// Headphone volume as a fader-law position (read-only; set on the mixer).
+    pub headphone_level: Option<u8>,
     pub fx_muted: bool,
     pub snapshot_resync_at: Option<Instant>,
     #[cfg(any(debug_assertions, feature = "dev-tools"))]
     pub calibration: CalibrationState,
+}
+
+/// How long BLE notifications may pause before the live link counts as idle.
+pub const LIVE_TIMEOUT: Duration = Duration::from_secs(3);
+const METER_STALE: Duration = Duration::from_millis(1500);
+const PEAK_HOLD: Duration = Duration::from_secs(2);
+
+/// Latest meter values from the mixer (fader-law positions, 0 = silence, ~191 = 0 dBFS).
+#[derive(Debug, Clone, Default)]
+pub struct Meters {
+    pub values: [u8; METER_SLOTS],
+    pub gain_reduction: u16,
+    pub updated: Option<Instant>,
+    peaks: [(u8, Option<Instant>); METER_SLOTS],
+}
+
+impl Meters {
+    pub fn update(&mut self, values: [u8; METER_SLOTS], gain_reduction: u16) {
+        let now = Instant::now();
+        for (slot, &v) in values.iter().enumerate() {
+            let (peak, at) = &mut self.peaks[slot];
+            let expired = at.map(|t| now.duration_since(t) > PEAK_HOLD).unwrap_or(true);
+            if v >= *peak || expired {
+                *peak = v;
+                *at = Some(now);
+            }
+        }
+        self.values = values;
+        self.gain_reduction = gain_reduction;
+        self.updated = Some(now);
+    }
+
+    /// True once at least one meter update has been received.
+    pub fn available(&self) -> bool {
+        self.updated.is_some()
+    }
+
+    fn fresh(&self) -> bool {
+        self.updated.map(|t| t.elapsed() < METER_STALE).unwrap_or(false)
+    }
+
+    pub fn level(&self, slot: usize) -> u8 {
+        if self.fresh() {
+            self.values.get(slot).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Highest value of the last `PEAK_HOLD`.
+    pub fn peak(&self, slot: usize) -> u8 {
+        match self.peaks.get(slot) {
+            Some((v, Some(t))) if self.fresh() && t.elapsed() <= PEAK_HOLD => *v,
+            _ => 0,
+        }
+    }
 }
 
 const CHANNEL_RANGE: RangeInclusive<u8> = 0..=6;
@@ -120,6 +187,15 @@ impl FLOW8Controller {
         for fx in &mut self.fx_slots {
             fx.mark_all_unsynced();
         }
+    }
+
+    /// BLE notifications are arriving (live updates and meters work).
+    pub fn ble_live(&self) -> bool {
+        self.ble_status == BleStatus::Connected
+            && self
+                .ble_last_packet
+                .map(|t| t.elapsed() < LIVE_TIMEOUT)
+                .unwrap_or(false)
     }
 
     pub fn is_globally_synced(&self) -> bool {
@@ -184,7 +260,13 @@ impl FLOW8Controller {
             sync_interval: SyncInterval::Min2,
             last_sync_time: None,
             snapshot_names: vec![None; SNAPSHOT_COUNT],
-            snapshot_names_receiver: None,
+            ble_packet_receiver: None,
+            ble_reassembler: Reassembler::default(),
+            ble_last_packet: None,
+            ble_last_meter_request: None,
+            last_local_edit: None,
+            meters: Meters::default(),
+            headphone_level: None,
             fx_muted: false,
             snapshot_resync_at: None,
             #[cfg(any(debug_assertions, feature = "dev-tools"))]
