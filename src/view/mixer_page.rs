@@ -11,7 +11,8 @@ use crate::view::widgets::{
 };
 use iced::{
     widget::{
-        button, column, container, progress_bar, row, text, tooltip, tooltip::Position,
+        button, column, container, progress_bar, row, text, text_input, tooltip,
+        tooltip::Position,
         Column, Space,
     },
     Background, Border, Center, Element, Fill, Length,
@@ -24,7 +25,7 @@ pub fn view_mixer(controller: &FLOW8Controller) -> Element<'_, InterfaceMessage>
     let channels_row: Vec<Element<InterfaceMessage>> = controller
         .channels
         .iter()
-        .map(|c| build_channel_strip(c, &controller.meters))
+        .map(|c| build_channel_strip(c, &controller.meters, controller.ble_live()))
         .collect();
 
     let channels_section = container(
@@ -64,7 +65,7 @@ pub fn view_mixer(controller: &FLOW8Controller) -> Element<'_, InterfaceMessage>
         .into()
 }
 
-const NAME_SLOT_HEIGHT: f32 = 16.0;
+const NAME_SLOT_HEIGHT: f32 = 20.0;
 const PHANTOM_SLOT_HEIGHT: f32 = 30.0;
 const H_SLIDER_SLOT_HEIGHT: f32 = 38.0;
 
@@ -84,7 +85,11 @@ fn fader_with_meters<'a>(
         .into()
 }
 
-fn build_channel_strip<'a>(channel: &'a Channel, meters: &Meters) -> Element<'a, InterfaceMessage> {
+fn build_channel_strip<'a>(
+    channel: &'a Channel,
+    meters: &Meters,
+    can_rename: bool,
+) -> Element<'a, InterfaceMessage> {
     let mut col = Column::new()
         .width(Fill)
         .align_x(Center)
@@ -93,7 +98,24 @@ fn build_channel_strip<'a>(channel: &'a Channel, meters: &Meters) -> Element<'a,
 
     col = col.push(text(channel.display_label()).size(13));
 
-    let name_content: Element<'_, InterfaceMessage> = if !channel.name.is_empty() {
+    let ch_id = channel.id;
+    let name_content: Element<'_, InterfaceMessage> = if can_rename {
+        let value = channel.name_draft.as_deref().unwrap_or(&channel.name);
+        tooltip(
+            text_input("Name", value)
+                .on_input(move |v| InterfaceMessage::ChannelNameInput(ch_id, v))
+                .on_submit(InterfaceMessage::ChannelNameSubmit(ch_id))
+                .size(11)
+                .padding([1, 4])
+                .align_x(Center),
+            container(text("Type a name and press Enter to rename on the mixer").size(11))
+                .padding(6)
+                .style(container::rounded_box),
+            Position::Top,
+        )
+        .gap(4)
+        .into()
+    } else if !channel.name.is_empty() {
         text(&channel.name).size(11).into()
     } else {
         Space::new().into()
@@ -109,7 +131,6 @@ fn build_channel_strip<'a>(channel: &'a Channel, meters: &Meters) -> Element<'a,
     col = col.push(build_phantom_slot(channel));
 
     let strip = &channel.channel_strip;
-    let ch_id = channel.id;
 
     col = col.push(build_h_slider_slot(
         channel.has_gain(),

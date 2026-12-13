@@ -135,7 +135,7 @@ Each input channel strip contains (from top to bottom):
 | Control | Type | Availability |
 |---------|------|--------------|
 | **Channel label** | Text (e.g., "Ch 1", "USB/BT") | All channels |
-| **Channel name** | Text (loaded via BLE, e.g., "Saxophone") | All channels |
+| **Channel name** | Text (loaded via BLE, e.g., "Saxophone"); editable while the BLE link is live — type a name and press **Enter** to rename the channel on the mixer (up to 20 ASCII characters) | All channels |
 | **Mute / Solo** | Toggle buttons (M and S) | All channels |
 | **48V** | Toggle button (double-click to activate) | Ch 1–2 only (XLR) |
 | **Gain** | Horizontal slider (-20 to +60 dB) | Ch 1–6 only |

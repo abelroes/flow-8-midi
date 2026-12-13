@@ -487,6 +487,16 @@ pub fn request_mixer_state(conn: &BleConnection) -> Result<(), String> {
     conn.write(&proto::get_mixer_state())
 }
 
+/// Rename an input channel on the mixer.
+pub fn write_channel_label(
+    conn: &BleConnection,
+    id: u8,
+    icon: u16,
+    name: &str,
+) -> Result<(), String> {
+    conn.write(&proto::channel_label(id, icon, name))
+}
+
 pub fn request_meters(conn: &BleConnection) -> Result<(), String> {
     conn.write(&proto::meter_request(proto::ID_MAIN))
 }

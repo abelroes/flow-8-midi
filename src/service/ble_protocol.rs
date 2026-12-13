@@ -111,6 +111,28 @@ pub fn midi_dump_trigger() -> Vec<u8> {
     frame(T_MIDI_DUMP, &[])
 }
 
+/// Longest channel name the protocol carries (21-byte field incl. terminator).
+pub const LABEL_MAX_LEN: usize = 20;
+
+/// Keep only what a channel label can hold: printable ASCII, at most
+/// [`LABEL_MAX_LEN`] characters.
+pub fn sanitize_label(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .take(LABEL_MAX_LEN)
+        .collect()
+}
+
+/// Rename an input channel. `icon` is the channel's current icon (kept unchanged).
+pub fn channel_label(id: u8, icon: u16, name: &str) -> Vec<u8> {
+    let name = sanitize_label(name);
+    let mut payload = vec![id];
+    payload.extend_from_slice(&icon.to_be_bytes());
+    payload.push(name.len() as u8);
+    payload.extend_from_slice(name.as_bytes());
+    frame(T_LABEL, &payload)
+}
+
 /// Subscribe to meter updates for all inputs plus the given output channel (stereo).
 /// The mixer then pushes a 0x22 meter update roughly every 300 ms.
 pub fn meter_request(output_id: u8) -> Vec<u8> {
@@ -298,6 +320,7 @@ pub struct InputState {
     pub balance: f32,
     pub peq_gain_db: [f32; 4],
     pub label: String,
+    pub label_icon: u16,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -344,12 +367,12 @@ pub struct MixerState {
     pub last_snapshot: i8,
 }
 
-fn read_label(r: &mut Reader) -> Option<String> {
+fn read_label(r: &mut Reader) -> Option<(String, u16)> {
     let _id = r.u8()?;
-    let _icon = r.u16()?;
+    let icon = r.u16()?;
     let text = r.string()?;
     r.end_struct();
-    Some(text)
+    Some((text, icon))
 }
 
 fn read_input(r: &mut Reader) -> Option<InputState> {
@@ -369,7 +392,7 @@ fn read_input(r: &mut Reader) -> Option<InputState> {
     let peq_gain_db = r.array::<4>()?.map(fix8_eq_db);
     let _peq_freq = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
     let _peq_q = r.array::<4>()?;
-    let label = read_label(r)?;
+    let (label, label_icon) = read_label(r)?;
     r.end_struct();
     Some(InputState {
         id,
@@ -386,6 +409,7 @@ fn read_input(r: &mut Reader) -> Option<InputState> {
         balance,
         peq_gain_db,
         label,
+        label_icon,
     })
 }
 
@@ -493,7 +517,7 @@ pub enum Event {
     LowCut { id: u8, on: bool, hz: u16 },
     Peq { id: u8, band: u8, gain_db: f32 },
     Geq { id: u8, band: u8, gain_db: f32 },
-    Label { id: u8, text: String },
+    Label { id: u8, icon: u16, text: String },
     FxSetup { id: u8, value1: u8, value2: u8 },
     FxPreset { id: u8, preset: u8 },
     Meters { values: [u8; METER_SLOTS], gain_reduction: u16 },
@@ -563,9 +587,10 @@ pub fn decode(kind: u8, payload: &[u8]) -> Option<Event> {
         }
         T_LABEL => {
             let id = r.u8()?;
-            let _icon = r.u16()?;
+            let icon = r.u16()?;
             Event::Label {
                 id,
+                icon,
                 text: r.string()?,
             }
         }
@@ -667,6 +692,7 @@ mod tests {
 
         assert_eq!(s.inputs.len(), 7);
         assert_eq!(s.inputs[0].label, "DYN-MIC");
+        assert_eq!(s.inputs[0].label_icon, 0);
         assert_eq!(s.inputs[0].gain_db, 45.0);
         assert_eq!(s.inputs[1].gain_db, 30.0);
         assert_eq!(s.inputs[1].hpf_hz, 20);
@@ -690,6 +716,22 @@ mod tests {
         assert_eq!(s.fx_tempo, 60);
         assert_eq!(s.selected_output, ID_MAIN);
         assert_eq!(s.last_snapshot, -1);
+    }
+
+    #[test]
+    fn channel_label_round_trip() {
+        let packet = channel_label(2, 0x0102, "Vocals\u{e9}\n");
+        let mut r = Reassembler::default();
+        let (kind, payload) = r.push(&packet).expect("valid packet");
+        assert_eq!(
+            decode(kind, &payload),
+            Some(Event::Label {
+                id: 2,
+                icon: 0x0102,
+                text: "Vocals".to_string()
+            })
+        );
+        assert_eq!(sanitize_label(&"x".repeat(30)).len(), LABEL_MAX_LEN);
     }
 
     #[test]

@@ -126,9 +126,10 @@ pub fn apply_event(c: &mut FLOW8Controller, ev: Event) -> FollowUp {
                 set_nine_band(bus, band as usize, range_to_cc(gain_db, EQ_DB_MIN, EQ_DB_MAX));
             }
         }
-        Event::Label { id, text } => {
+        Event::Label { id, icon, text } => {
             if let Some(ch) = input(c, id) {
                 ch.name = text;
+                ch.name_icon = icon;
                 ch.name_synced = true;
             }
         }
@@ -263,6 +264,7 @@ pub fn apply_mixer_state(c: &mut FLOW8Controller, s: &MixerState) {
     for i in &s.inputs {
         let Some(ch) = input(c, i.id) else { continue };
         ch.name = i.label.clone();
+        ch.name_icon = i.label_icon;
         ch.name_synced = true;
         ch.is_muted = i.muted;
         ch.mute_synced = true;

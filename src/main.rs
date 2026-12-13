@@ -276,6 +276,7 @@ fn is_local_edit(message: &InterfaceMessage) -> bool {
             | FxParam1(..)
             | FxParam2(..)
             | FxMute
+            | ChannelNameSubmit(_)
     )
 }
 
@@ -488,6 +489,37 @@ fn update_interface(controller: &mut FLOW8Controller, message: InterfaceMessage)
                 }
             } else {
                 c.phantom_last_click = Some(now);
+            }
+        }
+
+        InterfaceMessage::ChannelNameInput(ch, value) => {
+            let c = &mut controller.channels[ch as usize];
+            c.name_draft = Some(ble_protocol::sanitize_label(&value));
+        }
+        InterfaceMessage::ChannelNameSubmit(ch) => {
+            let c = &mut controller.channels[ch as usize];
+            let Some(name) = c.name_draft.take() else {
+                return;
+            };
+            if name == c.name {
+                return;
+            }
+            let (icon, previous) = (c.name_icon, std::mem::replace(&mut c.name, name.clone()));
+            let result = controller
+                .ble_connection
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|conn| ble::write_channel_label(conn, ch, icon, &name)));
+            match result {
+                Some(Ok(())) => log!("[APP] Channel {} renamed to \"{}\"", ch + 1, name),
+                Some(Err(e)) => {
+                    log_error!("[APP] Renaming channel {} failed: {}", ch + 1, e);
+                    controller.channels[ch as usize].name = previous;
+                }
+                None => {
+                    log_warn!("[APP] No BLE connection for renaming");
+                    controller.channels[ch as usize].name = previous;
+                }
             }
         }
 
