@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use uuid::Uuid;
 
+use super::ble_protocol as proto;
 use crate::{log, log_debug, log_error, log_warn};
 
 const SERVICE_UUID: &str = "14839ad4-8d7e-415c-9a42-167340cf2339";
@@ -14,16 +15,15 @@ const FLOW8_NAME_KEYWORD: &str = "FLOW";
 const SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-const AUTH_PACKET: [u8; 19] = [
-    0x39, 0x01, 0xFD, 0x06, 0x2B, 0x06, 0x39, 0xF1, 0x7F, 0xE7, 0xB7, 0x27, 0x8B, 0x8F, 0x35,
-    0x5A, 0x49, 0x5C, 0x2A,
+/// 16-byte client ID sent in the handshake (0x39). The mixer remembers it as a paired
+/// app when it is in "App" pairing mode.
+const CLIENT_ID: [u8; 16] = [
+    0xFD, 0x06, 0x2B, 0x06, 0x39, 0xF1, 0x7F, 0xE7, 0xB7, 0x27, 0x8B, 0x8F, 0x35, 0x5A, 0x49,
+    0x5C,
 ];
-const SESSION_START_PACKET: [u8; 3] = [0x37, 0x01, 0x38];
-const CONFIG_REQUEST_PACKET: [u8; 3] = [0x07, 0x01, 0x08];
-const DUMP_TRIGGER_PACKET: [u8; 3] = [0x4B, 0x01, 0x4C];
 
-const SNAPSHOT_RESPONSE_TYPE: u8 = 0x27;
-const STATE_DUMP_TYPE: u8 = 0x38;
+/// Raw notification packets from the FLOW 8, in arrival order.
+pub type PacketSender = mpsc::Sender<Vec<u8>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BleStatus {
@@ -50,9 +50,53 @@ impl std::fmt::Display for BleStatus {
     }
 }
 
+enum Transport {
+    Btleplug {
+        peripheral: Peripheral,
+        characteristic: Characteristic,
+    },
+    #[cfg(windows)]
+    Win32(super::ble_win32::Win32Link),
+}
+
 pub struct BleConnection {
-    pub peripheral: Peripheral,
-    pub characteristic: Characteristic,
+    transport: Transport,
+}
+
+impl BleConnection {
+    pub fn write(&self, data: &[u8]) -> Result<(), String> {
+        match &self.transport {
+            Transport::Btleplug {
+                peripheral,
+                characteristic,
+            } => {
+                let rt = tokio::runtime::Runtime::new()
+                    .map_err(|e| format!("Tokio runtime error: {}", e))?;
+                rt.block_on(peripheral.write(characteristic, data, WriteType::WithResponse))
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(windows)]
+            Transport::Win32(link) => link.write(data),
+        }
+    }
+
+    /// Whether notifications are known to reach us (live updates, meters, BLE state).
+    /// btleplug on Windows drops them; on other platforms it is decided at runtime.
+    pub fn is_live_transport(&self) -> bool {
+        match &self.transport {
+            Transport::Btleplug { .. } => false,
+            #[cfg(windows)]
+            Transport::Win32(_) => true,
+        }
+    }
+
+    pub fn transport_name(&self) -> &'static str {
+        match &self.transport {
+            Transport::Btleplug { .. } => "btleplug",
+            #[cfg(windows)]
+            Transport::Win32(_) => "Win32 GATT",
+        }
+    }
 }
 
 fn service_uuid() -> Uuid {
@@ -150,6 +194,23 @@ async fn scan_for_flow8(adapter: &Adapter) -> Result<Peripheral, String> {
     name_match.ok_or_else(|| "FLOW 8 LE not found during scan".to_string())
 }
 
+/// Scan for the FLOW 8 and return its Bluetooth address as raw bytes (MSB first).
+/// Used by the `ble_pair` dev tool.
+#[allow(dead_code)]
+pub fn find_flow8_address() -> Result<[u8; 6], String> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {}", e))?;
+    rt.block_on(async {
+        let adapter = get_adapter().await?;
+        let p = scan_for_flow8(&adapter).await?;
+        let props = p
+            .properties()
+            .await
+            .map_err(|e| format!("Properties error: {}", e))?
+            .ok_or("No properties")?;
+        Ok(props.address.into_inner())
+    })
+}
+
 async fn connect_peripheral(peripheral: &Peripheral) -> Result<(), String> {
     log!("[BLE] Connecting ({}s timeout)...", CONNECT_TIMEOUT.as_secs());
 
@@ -169,11 +230,45 @@ async fn connect_peripheral(peripheral: &Peripheral) -> Result<(), String> {
 
 const MAX_CONNECT_RETRIES: u32 = 2;
 
+/// Write with response; if Windows cancels it (e.g. HRESULT 0x800704C7) and the
+/// characteristic supports it, retry as write-without-response.
+async fn write_with_fallback(
+    peripheral: &Peripheral,
+    characteristic: &Characteristic,
+    data: &[u8],
+) -> Result<(), String> {
+    use btleplug::api::CharPropFlags;
+
+    match peripheral
+        .write(characteristic, data, WriteType::WithResponse)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if !characteristic
+                .properties
+                .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE)
+            {
+                return Err(e.to_string());
+            }
+            log_warn!(
+                "[BLE] Write with response failed ({}), retrying without response",
+                e
+            );
+            peripheral
+                .write(characteristic, data, WriteType::WithoutResponse)
+                .await
+                .map_err(|e2| format!("{} / without response: {}", e, e2))
+        }
+    }
+}
+
 async fn connect_and_auth(
     peripheral: &Peripheral,
     status_tx: &mpsc::Sender<BleStatus>,
 ) -> Result<Characteristic, String> {
     let mut last_err = String::new();
+    let handshake = proto::handshake(&CLIENT_ID);
 
     for attempt in 0..=MAX_CONNECT_RETRIES {
         if attempt > 0 {
@@ -208,290 +303,237 @@ async fn connect_and_auth(
             }
         };
 
-        log!("[BLE] Characteristic found.");
+        log!("[BLE] Characteristic found (props: {:?}).", characteristic.properties);
         let _ = status_tx.send(BleStatus::Authenticating);
 
-        log!("[BLE] Sending auth key...");
-        if let Err(e) = peripheral
-            .write(&characteristic, &AUTH_PACKET, WriteType::WithResponse)
-            .await
-        {
-            log_warn!("[BLE] Auth write failed: {}", e);
+        // Give the link a moment to settle (encryption / MTU exchange) before first write.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // The FLOW 8 characteristic has no CCCD: the subscribe call registers the
+        // value-changed handler but its CCCD write fails. Platforms that deliver
+        // CCCD-less notifications still pass them on.
+        match peripheral.subscribe(&characteristic).await {
+            Ok(_) => log!("[BLE] Subscribed to notifications"),
+            Err(e) => log!("[BLE] CCCD write refused ({}); listening anyway", e),
+        }
+
+        log!("[BLE] Sending handshake...");
+        if let Err(e) = write_with_fallback(peripheral, &characteristic, &handshake).await {
+            log_warn!("[BLE] Handshake write failed: {}", e);
             peripheral.disconnect().await.ok();
-            last_err = format!("Auth write failed: {}", e);
+            last_err = format!("Handshake write failed: {}", e);
             continue;
         }
 
         tokio::time::sleep(Duration::from_millis(300)).await;
-
-        log!("[BLE] Sending session start...");
-        if let Err(e) = peripheral
-            .write(&characteristic, &SESSION_START_PACKET, WriteType::WithResponse)
-            .await
-        {
-            log_warn!("[BLE] Session start write failed: {}", e);
-            peripheral.disconnect().await.ok();
-            last_err = format!("Session start write failed: {}", e);
-            continue;
-        }
-
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        log!("[BLE] Authenticated and session started");
         return Ok(characteristic);
     }
 
     Err(last_err)
 }
 
-fn parse_snapshot_names(data: &[u8]) -> Vec<Option<String>> {
-    let mut names: Vec<Option<String>> = Vec::new();
-
-    if data.len() < 3 || data[0] != SNAPSHOT_RESPONSE_TYPE {
-        log_warn!(
-            "[BLE] Unexpected snapshot response: len={}, first_byte=0x{:02X}",
-            data.len(),
-            data.first().copied().unwrap_or(0)
-        );
-        return names;
-    }
-
-    let payload = &data[2..data.len().saturating_sub(1)];
-    let mut pos = 0;
-
-    log_debug!(
-        "[BLE] Parsing snapshot payload: {} bytes (full packet {} bytes)",
-        payload.len(),
-        data.len()
-    );
-
-    while pos < payload.len() && names.len() < 15 {
-        let len = payload[pos] as usize;
-        pos += 1;
-
-        if len == 0 {
-            names.push(None);
-        } else if pos + len <= payload.len() {
-            match std::str::from_utf8(&payload[pos..pos + len]) {
-                Ok(s) => {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        names.push(None);
-                    } else {
-                        log_debug!("[BLE] Snapshot {}: \"{}\"", names.len() + 1, trimmed);
-                        names.push(Some(trimmed.to_string()));
-                    }
+/// Forward btleplug notifications into the packet channel until the stream ends.
+fn spawn_btleplug_forwarder(peripheral: Peripheral, packet_tx: PacketSender) {
+    std::thread::spawn(move || {
+        use tokio_stream::StreamExt;
+        let Ok(rt) = tokio::runtime::Runtime::new() else {
+            return;
+        };
+        rt.block_on(async {
+            let mut stream = match peripheral.notifications().await {
+                Ok(s) => s,
+                Err(e) => {
+                    log_warn!("[BLE] Notification stream error: {}", e);
+                    return;
                 }
-                Err(_) => {
-                    log_debug!(
-                        "[BLE] Snapshot {}: invalid UTF-8 ({} bytes)",
-                        names.len() + 1,
-                        len
-                    );
-                    names.push(None);
+            };
+            while let Some(n) = stream.next().await {
+                if packet_tx.send(n.value).is_err() {
+                    break;
                 }
             }
-            pos += len;
-        } else {
-            log_debug!("[BLE] Snapshot parse ended: pos={} + len={} > payload.len()={}", pos - 1, len, payload.len());
-            break;
-        }
-    }
-
-    names
+            log_debug!("[BLE] Notification stream ended");
+        });
+    });
 }
 
-async fn fetch_snapshot_names(
-    peripheral: &Peripheral,
-    characteristic: &Characteristic,
-) -> Result<Vec<Option<String>>, String> {
-    use tokio_stream::StreamExt;
-
-    log!("[BLE] Subscribing to notifications for snapshot fetch...");
-    let mut subscribed = false;
-    for attempt in 0..3u64 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
-        }
-        match peripheral.subscribe(characteristic).await {
-            Ok(_) => {
-                subscribed = true;
-                break;
-            }
-            Err(e) => log_warn!("[BLE] Subscribe attempt {}/3: {}", attempt + 1, e),
-        }
-    }
-    if !subscribed {
-        log_warn!("[BLE] Subscribe failed after 3 attempts, snapshot names unavailable");
-        return Ok(Vec::new());
-    }
-
-    let mut notification_stream = match peripheral.notifications().await {
-        Ok(s) => s,
-        Err(e) => {
-            log_warn!("[BLE] Notification stream error: {}", e);
-            peripheral.unsubscribe(characteristic).await.ok();
-            return Ok(Vec::new());
-        }
-    };
-
-    log!("[BLE] Draining state dump (0x38)...");
-    let drain_result = tokio::time::timeout(Duration::from_secs(3), async {
-        let mut dump_chunks = 0u32;
-        while let Some(notification) = notification_stream.next().await {
-            if !notification.value.is_empty() {
-                let ptype = notification.value[0];
-                log_debug!(
-                    "[BLE] Notification: type=0x{:02X}, len={}",
-                    ptype,
-                    notification.value.len()
-                );
-                if ptype == STATE_DUMP_TYPE {
-                    dump_chunks += 1;
-                    if dump_chunks >= 4 {
-                        return dump_chunks;
-                    }
-                }
-            }
-        }
-        dump_chunks
-    })
-    .await;
-
-    match drain_result {
-        Ok(n) => log!("[BLE] State dump received ({} chunks)", n),
-        Err(_) => log_warn!("[BLE] State dump wait timed out, proceeding anyway"),
-    }
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    log!("[BLE] Requesting snapshot names (0x07)...");
-    if let Err(e) = peripheral
-        .write(characteristic, &CONFIG_REQUEST_PACKET, WriteType::WithResponse)
-        .await
-    {
-        log_warn!("[BLE] Config request write failed: {}", e);
-        peripheral.unsubscribe(characteristic).await.ok();
-        return Ok(Vec::new());
-    }
-
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(notification) = notification_stream.next().await {
-            if !notification.value.is_empty() {
-                let ptype = notification.value[0];
-                log_debug!(
-                    "[BLE] Notification: type=0x{:02X}, len={}",
-                    ptype,
-                    notification.value.len()
-                );
-                if ptype == SNAPSHOT_RESPONSE_TYPE {
-                    return Some(parse_snapshot_names(&notification.value));
-                }
-            }
-        }
-        None
-    })
-    .await;
-
-    peripheral.unsubscribe(characteristic).await.ok();
-
-    match result {
-        Ok(Some(names)) => {
-            let named_count = names.iter().filter(|n| n.is_some()).count();
-            log!(
-                "[BLE] Parsed {} snapshot slots ({} with names)",
-                names.len(),
-                named_count
-            );
-            Ok(names)
-        }
-        Ok(None) => {
-            log_warn!("[BLE] Notification stream ended without snapshot response");
-            Ok(Vec::new())
-        }
-        Err(_) => {
-            log_warn!("[BLE] Timeout waiting for snapshot names (5s)");
-            Ok(Vec::new())
-        }
-    }
-}
-
-pub fn connect_flow8_ble(
-    status_tx: mpsc::Sender<BleStatus>,
-    snapshot_tx: mpsc::Sender<Vec<Option<String>>>,
+async fn connect_btleplug(
+    status_tx: &mpsc::Sender<BleStatus>,
+    packet_tx: PacketSender,
 ) -> Result<BleConnection, String> {
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {}", e))?;
-
-    rt.block_on(async {
-        let _ = status_tx.send(BleStatus::Scanning);
-        let adapter = get_adapter().await?;
-
-        let peripheral = match scan_for_flow8(&adapter).await {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = status_tx.send(BleStatus::Error);
-                return Err(e);
-            }
-        };
-
-        let characteristic = match connect_and_auth(&peripheral, &status_tx).await {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = status_tx.send(BleStatus::Error);
-                return Err(e);
-            }
-        };
-
-        let _ = status_tx.send(BleStatus::Connected);
-
-        match fetch_snapshot_names(&peripheral, &characteristic).await {
-            Ok(names) if !names.is_empty() => {
-                let _ = snapshot_tx.send(names);
-            }
-            Ok(_) => log_warn!("[BLE] No snapshot names received"),
-            Err(e) => log_warn!("[BLE] Failed to get snapshot names: {}", e),
-        }
-
-        Ok(BleConnection {
+    let _ = status_tx.send(BleStatus::Scanning);
+    let adapter = get_adapter().await?;
+    let peripheral = scan_for_flow8(&adapter).await?;
+    let characteristic = connect_and_auth(&peripheral, status_tx).await?;
+    spawn_btleplug_forwarder(peripheral.clone(), packet_tx);
+    Ok(BleConnection {
+        transport: Transport::Btleplug {
             peripheral,
             characteristic,
-        })
+        },
     })
+}
+
+/// Open the FLOW 8 through the Win32 GATT API and complete the handshake.
+/// Fails fast when the device is not paired with Windows or does not answer.
+#[cfg(windows)]
+fn connect_win32(
+    status_tx: &mpsc::Sender<BleStatus>,
+    packet_tx: PacketSender,
+) -> Result<BleConnection, String> {
+    use super::ble_win32::Win32Link;
+
+    let _ = status_tx.send(BleStatus::Connecting);
+    let (inner_tx, inner_rx) = mpsc::channel::<Vec<u8>>();
+    let link = Win32Link::open(inner_tx)?;
+
+    let _ = status_tx.send(BleStatus::Authenticating);
+    link.write(&proto::handshake(&CLIENT_ID))?;
+
+    // Wait for the handshake reply; keep everything received so far.
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut early = Vec::new();
+    let mut answered = false;
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match inner_rx.recv_timeout(left) {
+            Ok(p) => {
+                let kind = p.first().copied();
+                early.push(p);
+                if kind == Some(proto::T_HANDSHAKE_REPLY) {
+                    answered = true;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !answered {
+        return Err("No handshake reply (is the FLOW 8 on and in App pairing mode?)".into());
+    }
+
+    std::thread::spawn(move || {
+        for p in early.into_iter().chain(inner_rx.iter()) {
+            if packet_tx.send(p).is_err() {
+                break;
+            }
+        }
+    });
+
+    Ok(BleConnection {
+        transport: Transport::Win32(link),
+    })
+}
+
+/// Connect, authenticate and start the session. Notifications are forwarded to
+/// `packet_tx`. After this returns the full mixer state (0x38), snapshot names and
+/// meter updates have been requested.
+pub fn connect_flow8_ble(
+    status_tx: mpsc::Sender<BleStatus>,
+    packet_tx: PacketSender,
+) -> Result<BleConnection, String> {
+    #[cfg(windows)]
+    let win32 = match connect_win32(&status_tx, packet_tx.clone()) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            log_warn!("[BLE] Win32 GATT link unavailable: {}", e);
+            log!("[BLE] Falling back to WinRT (no live updates on Windows)");
+            None
+        }
+    };
+    #[cfg(not(windows))]
+    let win32: Option<BleConnection> = None;
+
+    let conn = match win32 {
+        Some(c) => c,
+        None => {
+            let rt = tokio::runtime::Runtime::new()
+                .map_err(|e| format!("Tokio runtime error: {}", e))?;
+            match rt.block_on(connect_btleplug(&status_tx, packet_tx)) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = status_tx.send(BleStatus::Error);
+                    return Err(e);
+                }
+            }
+        }
+    };
+    log!("[BLE] Handshake done via {}", conn.transport_name());
+
+    for (label, packet) in [
+        ("mixer state", proto::get_mixer_state()),
+        ("snapshot names", proto::get_snapshot_list()),
+        ("meters", proto::meter_request(proto::ID_MAIN)),
+    ] {
+        if let Err(e) = conn.write(&packet) {
+            log_warn!("[BLE] Requesting {} failed: {}", label, e);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = status_tx.send(BleStatus::Connected);
+    Ok(conn)
 }
 
 pub fn send_dump_trigger(conn: &BleConnection) -> Result<(), String> {
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {}", e))?;
+    log!("[BLE] Sending dump trigger (0x4B)...");
+    conn.write(&proto::midi_dump_trigger())
+        .map_err(|e| format!("Dump trigger write failed: {}", e))?;
+    log!("[BLE] Dump trigger sent. SysEx should arrive via USB MIDI.");
+    Ok(())
+}
 
-    rt.block_on(async {
-        log!("[BLE] Sending dump trigger (0x4B)...");
-        conn.peripheral
-            .write(
-                &conn.characteristic,
-                &DUMP_TRIGGER_PACKET,
-                WriteType::WithResponse,
-            )
-            .await
-            .map_err(|e| format!("Dump trigger write failed: {}", e))?;
+/// Ask for the full mixer state; it arrives as a 0x38 notification.
+pub fn request_mixer_state(conn: &BleConnection) -> Result<(), String> {
+    conn.write(&proto::get_mixer_state())
+}
 
-        log!("[BLE] Dump trigger sent. SysEx should arrive via USB MIDI.");
-        Ok(())
-    })
+/// Rename an input channel on the mixer.
+pub fn write_channel_label(
+    conn: &BleConnection,
+    id: u8,
+    icon: u16,
+    name: &str,
+) -> Result<(), String> {
+    conn.write(&proto::channel_label(id, icon, name))
+}
+
+pub fn request_meters(conn: &BleConnection) -> Result<(), String> {
+    conn.write(&proto::meter_request(proto::ID_MAIN))
 }
 
 pub fn disconnect(conn: &BleConnection) {
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(e) => {
-            log_error!("[BLE] Could not create runtime for disconnect: {}", e);
-            return;
+    match &conn.transport {
+        Transport::Btleplug { peripheral, .. } => {
+            let rt = match tokio::runtime::Runtime::new() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log_error!("[BLE] Could not create runtime for disconnect: {}", e);
+                    return;
+                }
+            };
+            match rt.block_on(peripheral.disconnect()) {
+                Ok(_) => log!("[BLE] Disconnected"),
+                Err(e) => log_warn!("[BLE] Disconnect error: {}", e),
+            }
         }
-    };
+        // The Win32 link closes when the connection is dropped.
+        #[cfg(windows)]
+        Transport::Win32(_) => log!("[BLE] Disconnected"),
+    }
+}
 
-    rt.block_on(async {
-        if let Err(e) = conn.peripheral.disconnect().await {
-            log_warn!("[BLE] Disconnect error: {}", e);
-        } else {
-            log!("[BLE] Disconnected");
-        }
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_matches_known_packet() {
+        assert_eq!(
+            proto::handshake(&CLIENT_ID),
+            vec![
+                0x39, 0x01, 0xFD, 0x06, 0x2B, 0x06, 0x39, 0xF1, 0x7F, 0xE7, 0xB7, 0x27, 0x8B,
+                0x8F, 0x35, 0x5A, 0x49, 0x5C, 0x2A,
+            ]
+        );
+    }
 }

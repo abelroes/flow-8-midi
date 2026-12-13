@@ -17,6 +17,8 @@ pub enum InterfaceMessage {
     LowCut(ChannelId, u8),
     Compressor(ChannelId, u8),
     PhantomPower(ChannelId),
+    ChannelNameInput(ChannelId, String),
+    ChannelNameSubmit(ChannelId),
 
     EqLow(ChannelId, u8),
     EqLowMid(ChannelId, u8),

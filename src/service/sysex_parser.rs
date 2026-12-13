@@ -1,4 +1,5 @@
 use crate::model::flow8::FLOW8Controller;
+use crate::model::scale::{level_db_to_cc as db_to_cc, range_to_cc};
 use crate::{log, log_debug, log_warn};
 #[cfg(any(debug_assertions, feature = "dev-tools"))]
 use std::fs;
@@ -11,8 +12,6 @@ const BEHRINGER_ID: [u8; 3] = [0x00, 0x20, 0x32];
 const FLOW8_MODEL: u8 = 0x21;
 const MIN_DUMP_SIZE: usize = 100;
 
-const LEVEL_DB_MIN: f32 = -70.0;
-const LEVEL_DB_MAX: f32 = 10.0;
 const GAIN_MIN: f32 = -20.0;
 const GAIN_MAX: f32 = 60.0;
 const EQ_MIN: f32 = -15.0;
@@ -481,21 +480,6 @@ fn decode_float(data: &[u8], param: &FloatParam) -> Option<f32> {
         return None;
     }
     Some(value)
-}
-
-fn db_to_cc(db: f32) -> u8 {
-    if db < LEVEL_DB_MIN {
-        return 0;
-    }
-    let clamped = db.clamp(LEVEL_DB_MIN, LEVEL_DB_MAX);
-    let cc = 1.0 + ((clamped - LEVEL_DB_MIN) / (LEVEL_DB_MAX - LEVEL_DB_MIN)) * 126.0;
-    cc.round().clamp(0.0, 127.0) as u8
-}
-
-fn range_to_cc(value: f32, min: f32, max: f32) -> u8 {
-    let clamped = value.clamp(min, max);
-    let normalized = (clamped - min) / (max - min);
-    (normalized * 127.0).round() as u8
 }
 
 // ── Channel parameter apply functions ──────────────────────────────────

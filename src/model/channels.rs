@@ -55,6 +55,10 @@ pub enum PhantomPowerType {
 pub struct Channel {
     pub id: ChannelId,
     pub name: String,
+    /// Icon ID stored with the name on the mixer (kept when renaming).
+    pub name_icon: u16,
+    /// Name being typed in the UI, not yet sent to the mixer.
+    pub name_draft: Option<String>,
     pub name_synced: bool,
     pub is_muted: bool,
     pub is_soloed: bool,
@@ -75,6 +79,8 @@ impl Default for Channel {
         Self {
             id: 0,
             name: String::new(),
+            name_icon: 0,
+            name_draft: None,
             name_synced: false,
             is_muted: false,
             is_soloed: false,

@@ -36,8 +36,9 @@ A non-official cross-platform desktop MIDI controller for the [Behringer FLOW 8]
   - [10. Bluetooth (BLE) Sync](#10-bluetooth-ble-sync)
     - [10.1 Why Bluetooth?](#101-why-bluetooth)
     - [10.2 How It Works](#102-how-it-works)
-    - [10.3 Auto-Sync](#103-auto-sync)
-    - [10.4 Manual Sync](#104-manual-sync)
+    - [10.3 Live Updates and Meters](#103-live-updates-and-meters)
+    - [10.4 Auto-Sync](#104-auto-sync)
+    - [10.5 Manual Sync](#105-manual-sync)
   - [11. FAQ — Troubleshooting](#11-faq--troubleshooting)
   - [12. For Developers](#12-for-developers)
 
@@ -113,7 +114,7 @@ The **Sync** button (visible when BLE is connected) manually requests the curren
 
 | Color | Status |
 |-------|--------|
-| 🔵 Blue | Connected |
+| 🔵 Blue | Connected (the label reads **BT LIVE** while live updates and meters are active) |
 | 🟡 Yellow (blinking) | Scanning / Connecting / Authenticating |
 | 🔴 Red | Error |
 | ⚫ Gray | Disconnected or unavailable |
@@ -134,7 +135,7 @@ Each input channel strip contains (from top to bottom):
 | Control | Type | Availability |
 |---------|------|--------------|
 | **Channel label** | Text (e.g., "Ch 1", "USB/BT") | All channels |
-| **Channel name** | Text (loaded via BLE, e.g., "Saxophone") | All channels |
+| **Channel name** | Text (loaded via BLE, e.g., "Saxophone"); editable while the BLE link is live — type a name and press **Enter** to rename the channel on the mixer (up to 20 ASCII characters) | All channels |
 | **Mute / Solo** | Toggle buttons (M and S) | All channels |
 | **48V** | Toggle button (double-click to activate) | Ch 1–2 only (XLR) |
 | **Gain** | Horizontal slider (-20 to +60 dB) | Ch 1–6 only |
@@ -144,6 +145,8 @@ Each input channel strip contains (from top to bottom):
 | **Low Cut** | Horizontal slider (20–600 Hz) | Ch 1–6 only |
 
 > **Note:** Channel 7 (USB/BT) does not have Gain, Comp, or Low Cut controls — this matches the physical mixer's behavior.
+
+> **Note:** While the Bluetooth link is live (see [Section 10.3](#103-live-updates-and-meters)), a level meter is shown next to each fader — one bar for mono channels, two for stereo channels. Green is normal, yellow from about -5 dBFS, red at 0 dBFS (held for 2 seconds). Signals below -60 dBFS are shown as silence.
 
 > **Note:** Phantom Power (48V) requires a **double-click** to toggle, preventing accidental activation. The first click shows a warning; the second click confirms.
 
@@ -156,6 +159,8 @@ Three bus strips are displayed to the right of the input channels:
 | **Main** | Level (vertical slider), Bal (horizontal slider), Limiter (horizontal slider) |
 | **Monitor 1** | Level (vertical slider), Limiter (horizontal slider) |
 | **Monitor 2** | Level (vertical slider), Limiter (horizontal slider) |
+
+The **Main** bus shows a stereo level meter while the Bluetooth link is live. Below it, a **Phones** card shows the headphone volume as set by the knob on the mixer (display only — the FLOW 8 has no MIDI control for it).
 
 ***
 
@@ -235,7 +240,7 @@ Displays a grid of the 15 mixer snapshot slots (4 columns). Snapshot names are l
 
 > **Note:** Loading a snapshot recalls the saved preset on the mixer and triggers a resync after a short delay to update the UI. Loading works over USB — BLE is not required.
 
-> **Note:** Snapshot names are fetched via a separate BLE request during connection. If the BLE subscribe fails (a known issue on some Windows systems), names will not appear and all slots will look the same. The snapshots themselves still work — you just won't see their names.
+> **Note:** Snapshot names are fetched via Bluetooth during connection. On Windows this requires the FLOW 8 to be paired with Windows (see [Section 10.3](#103-live-updates-and-meters)). Without names, the snapshots themselves still work — all slots just look the same.
 
 ***
 
@@ -295,11 +300,27 @@ Once Bluetooth is connected, the app can:
 
 > **Important:** The FLOW 8 only supports **one Bluetooth connection at a time**. Disconnect the official Behringer app before connecting with this application.
 
-### 10.3 Auto-Sync
+### 10.3 Live Updates and Meters
 
-When BLE is connected and a sync interval is configured (Settings → Sync Interval), the app periodically requests the mixer's state and updates the UI to stay in sync.
+When the mixer's Bluetooth notifications reach the app, the link is **live** and the BT indicator reads **BT LIVE**:
 
-### 10.4 Manual Sync
+* Moving a fader, knob or button on the mixer updates the app immediately — no Sync needed.
+* Level meters are shown for all inputs and the Main bus.
+* The full mixer state is read over Bluetooth on connect and on every Sync, without the USB SysEx dump.
+* Loading a snapshot on the mixer itself refreshes the app automatically.
+
+**Setup:**
+
+1. Set the FLOW 8's Bluetooth pairing mode to **App**.
+2. **Windows only:** pair the FLOW 8's control link with Windows once. The Windows "Add a device" dialog usually lists only the audio device ("FLOW 8 Audio"), not the control link. Developers can run `cargo run --bin ble_pair --features dev-tools` with the mixer in App pairing mode to pair it.
+
+If the FLOW 8 is not paired with Windows, the app falls back to the previous behaviour: Bluetooth only triggers state dumps over USB, and there are no live updates or meters.
+
+### 10.4 Auto-Sync
+
+When BLE is connected and a sync interval is configured (Settings → Sync Interval), the app periodically requests the mixer's state and updates the UI to stay in sync. With a live link this is rarely needed, since changes arrive as they happen.
+
+### 10.5 Manual Sync
 
 Click the **Sync** button in the navigation bar to request an immediate state update from the mixer.
 
@@ -309,7 +330,7 @@ Click the **Sync** button in the navigation bar to request an immediate state up
 
 **Q: Snapshot names don't appear on Windows — all slots look the same.**
 
-A: This is a known Windows limitation. The BLE subscribe required to fetch snapshot names fails on some Windows systems with the error `"The attribute cannot be written."`. Snapshots themselves work fine — you can still load them by slot number. Only the names are unavailable. There is no workaround at this time; this appears to be a platform-level BLE issue.
+A: The FLOW 8 sends its data as Bluetooth notifications that the standard Windows Bluetooth API does not deliver. The app uses a different Windows API that does, but it only works when the FLOW 8 is **paired with Windows** (see [Section 10.3](#103-live-updates-and-meters)). Once paired, snapshot names, live updates and meters work. Snapshots can always be loaded by slot number, with or without names.
 
 ***
 
@@ -340,7 +361,7 @@ If nothing works, use **Copy Log** or **Save Log** on the Device Selection scree
 
 **Q: I moved a fader on the physical mixer, but the app didn't update.**
 
-A: This is expected behavior. USB MIDI to the FLOW 8 is **one-way** — the app can send commands to the mixer, but the mixer does not report physical control changes back over USB. To update the UI with the mixer's current state, connect via Bluetooth and use **Sync** (or enable Auto-Sync in Settings). See [Section 10](#10-bluetooth-ble-sync).
+A: USB MIDI to the FLOW 8 is **one-way** — the mixer does not report physical control changes back over USB. Changes on the mixer are reported over Bluetooth: with a live Bluetooth link (BT LIVE) the app follows the mixer immediately. Without it, use **Sync** (or enable Auto-Sync in Settings). See [Section 10](#10-bluetooth-ble-sync).
 
 ***
 

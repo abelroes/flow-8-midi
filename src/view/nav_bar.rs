@@ -207,7 +207,7 @@ fn build_ble_indicator(controller: &FLOW8Controller) -> Element<'_, InterfaceMes
     let color = match controller.ble_status {
         BleStatus::Connected => BLE_CONNECTED_COLOR,
         _ if is_busy => {
-            if controller.tick_counter % 5 < 3 {
+            if controller.tick_counter % 10 < 6 {
                 BLE_BUSY_COLOR
             } else {
                 BLE_BLINK_DIM
@@ -217,8 +217,10 @@ fn build_ble_indicator(controller: &FLOW8Controller) -> Element<'_, InterfaceMes
         _ => BLE_DISCONNECTED_COLOR,
     };
 
+    let live = controller.ble_live();
     let tip = match controller.ble_status {
-        BleStatus::Connected => "BLE connected",
+        BleStatus::Connected if live => "BLE connected — live updates and meters active",
+        BleStatus::Connected => "BLE connected (no live updates — sync via USB SysEx)",
         BleStatus::Scanning => "Scanning for FLOW 8 LE...",
         BleStatus::Connecting => "Connecting to FLOW 8 LE...",
         BleStatus::Authenticating => "Authenticating...",
@@ -229,7 +231,7 @@ fn build_ble_indicator(controller: &FLOW8Controller) -> Element<'_, InterfaceMes
 
     let content = row![
         text("\u{25CF}").size(10).color(color),
-        text("BT").size(10),
+        text(if live { "BT LIVE" } else { "BT" }).size(10),
     ]
     .spacing(3)
     .align_y(Center);

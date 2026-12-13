@@ -12,7 +12,7 @@ use view::{
     snapshots_page::view_snapshots,
 };
 use image::load_from_memory;
-use service::ble;
+use service::{ble, ble_live, ble_protocol};
 use service::midi::{
     connect_input_device, connect_to_device, create_sysex_channel, list_midi_input_devices,
     list_midi_output_devices, send_cc,
@@ -158,22 +158,32 @@ fn start_ble_connection(controller: &mut FLOW8Controller) {
     }
 
     let (status_tx, status_rx) = std::sync::mpsc::channel();
-    let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+    let (packet_tx, packet_rx) = std::sync::mpsc::channel();
     controller.ble_status_receiver = Some(status_rx);
-    controller.snapshot_names_receiver = Some(snapshot_rx);
+    controller.ble_packet_receiver = Some(packet_rx);
+    controller.ble_reassembler = Default::default();
+    controller.ble_last_packet = None;
+    controller.meters = Default::default();
     controller.ble_status = ble::BleStatus::Scanning;
 
     let conn_arc = controller.ble_connection.clone();
-    std::thread::spawn(move || match ble::connect_flow8_ble(status_tx, snapshot_tx) {
+    std::thread::spawn(move || match ble::connect_flow8_ble(status_tx, packet_tx) {
         Ok(conn) => {
-            log!("[BLE] Connection established. Sending dump trigger...");
-            let trigger_result = ble::send_dump_trigger(&conn);
+            // A live transport delivers the mixer state over BLE; otherwise fall back
+            // to the SysEx dump over USB MIDI.
+            let trigger_result = if conn.is_live_transport() {
+                None
+            } else {
+                log!("[BLE] Connection established. Sending dump trigger...");
+                Some(ble::send_dump_trigger(&conn))
+            };
             if let Ok(mut guard) = conn_arc.lock() {
                 *guard = Some(conn);
             }
             match trigger_result {
-                Ok(_) => log!("[BLE] Initial dump trigger sent"),
-                Err(e) => log_error!("[BLE] Initial dump trigger failed: {}", e),
+                Some(Ok(_)) => log!("[BLE] Initial dump trigger sent"),
+                Some(Err(e)) => log_error!("[BLE] Initial dump trigger failed: {}", e),
+                None => {}
             }
         }
         Err(e) => {
@@ -223,13 +233,164 @@ fn try_connect_flow8(controller: &mut FLOW8Controller) {
     }
 }
 
+/// UI tick; also the rate at which live BLE updates reach the screen.
+const TICK_MS: u64 = 100;
+
 fn subscription(_controller: &FLOW8Controller) -> Subscription<InterfaceMessage> {
-    iced::time::every(std::time::Duration::from_millis(200)).map(|_| InterfaceMessage::Tick)
+    iced::time::every(std::time::Duration::from_millis(TICK_MS)).map(|_| InterfaceMessage::Tick)
 }
 
 fn update(controller: &mut FLOW8Controller, message: InterfaceMessage) {
+    if is_local_edit(&message) {
+        controller.last_local_edit = Some(std::time::Instant::now());
+    }
     match_midi_command(&message, &mut controller.midi_conn);
     update_interface(controller, message);
+}
+
+/// Messages that change a mixer parameter from this app.
+fn is_local_edit(message: &InterfaceMessage) -> bool {
+    use InterfaceMessage::*;
+    matches!(
+        message,
+        Mute(..)
+            | Solo(..)
+            | Gain(..)
+            | Level(..)
+            | Balance(..)
+            | LowCut(..)
+            | Compressor(..)
+            | EqLow(..)
+            | EqLowMid(..)
+            | EqHiMid(..)
+            | EqHi(..)
+            | SendMon1(..)
+            | SendMon2(..)
+            | SendFx1(..)
+            | SendFx2(..)
+            | BusLevel(..)
+            | BusBalance(..)
+            | BusLimiter(..)
+            | BusNineBandEq(..)
+            | FxPreset(..)
+            | FxParam1(..)
+            | FxParam2(..)
+            | FxMute
+            | ChannelNameSubmit(_)
+    )
+}
+
+/// Mixer echoes of our own changes are ignored for this long.
+const ECHO_SUPPRESS_MS: u128 = 400;
+/// Re-request meters when none arrived for this long.
+const METER_RETRY_MS: u128 = 2000;
+/// A live link that stays silent this long is considered lost.
+const LINK_LOST_SECS: u64 = 10;
+
+/// Decode and apply all BLE notifications received since the last tick.
+fn process_ble_packets(controller: &mut FLOW8Controller) {
+    let packets: Vec<Vec<u8>> = controller
+        .ble_packet_receiver
+        .as_ref()
+        .map(|rx| std::iter::from_fn(|| rx.try_recv().ok()).collect())
+        .unwrap_or_default();
+    if packets.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if controller.ble_last_packet.is_none() {
+        log!("[BLE] Live updates active");
+    }
+    controller.ble_last_packet = Some(now);
+
+    let suppress_echo = controller
+        .last_local_edit
+        .map(|t| t.elapsed().as_millis() < ECHO_SUPPRESS_MS)
+        .unwrap_or(false);
+
+    for packet in packets {
+        let Some((kind, payload)) = controller.ble_reassembler.push(&packet) else {
+            continue;
+        };
+        let Some(event) = ble_protocol::decode(kind, &payload) else {
+            log_debug!("[BLE] Could not decode 0x{:02X} ({} bytes)", kind, payload.len());
+            continue;
+        };
+        if suppress_echo && ble_live::is_parameter_event(&event) {
+            continue;
+        }
+        if matches!(event, ble_protocol::Event::MixerState(_)) {
+            controller.last_sync_time = Some(now);
+        }
+        if ble_live::apply_event(controller, event) == ble_live::FollowUp::RequestState {
+            controller.snapshot_resync_at = Some(now);
+        }
+    }
+}
+
+/// Keep meters flowing and detect a lost live link.
+fn maintain_live_link(controller: &mut FLOW8Controller) {
+    if controller.ble_status != ble::BleStatus::Connected {
+        return;
+    }
+    let Some(last_packet) = controller.ble_last_packet else {
+        return;
+    };
+    if last_packet.elapsed().as_secs() >= LINK_LOST_SECS {
+        log_warn!("[BLE] No data from the FLOW 8 for {}s, link lost", LINK_LOST_SECS);
+        drop_ble_connection(controller);
+        return;
+    }
+    let meters_stale = controller
+        .meters
+        .updated
+        .map(|t| t.elapsed().as_millis() > METER_RETRY_MS)
+        .unwrap_or(true);
+    let may_request = controller
+        .ble_last_meter_request
+        .map(|t| t.elapsed().as_millis() > METER_RETRY_MS)
+        .unwrap_or(true);
+    if meters_stale && may_request {
+        controller.ble_last_meter_request = Some(std::time::Instant::now());
+        if let Ok(guard) = controller.ble_connection.lock() {
+            if let Some(conn) = guard.as_ref() {
+                log_debug!("[BLE] Requesting meters");
+                if let Err(e) = ble::request_meters(conn) {
+                    log_warn!("[BLE] Meter request failed: {}", e);
+                }
+            }
+        }
+    }
+}
+
+fn drop_ble_connection(controller: &mut FLOW8Controller) {
+    if let Ok(mut guard) = controller.ble_connection.lock() {
+        if let Some(ref conn) = *guard {
+            ble::disconnect(conn);
+        }
+        *guard = None;
+    }
+    controller.ble_status = ble::BleStatus::Disconnected;
+    controller.ble_status_receiver = None;
+    controller.ble_packet_receiver = None;
+    controller.ble_last_packet = None;
+    controller.meters = Default::default();
+    controller.headphone_level = None;
+    controller.last_sync_time = None;
+    controller.mark_all_unsynced();
+}
+
+/// Refresh the whole mixer state: over BLE when the live link works, otherwise via
+/// the SysEx dump over USB MIDI.
+fn request_resync(controller: &FLOW8Controller) -> Option<Result<(), String>> {
+    if !controller.ble_live() {
+        return try_ble_dump_trigger(controller);
+    }
+    controller
+        .ble_connection
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(ble::request_mixer_state))
 }
 
 fn try_ble_dump_trigger(controller: &FLOW8Controller) -> Option<Result<(), String>> {
@@ -277,17 +438,7 @@ fn update_interface(controller: &mut FLOW8Controller, message: InterfaceMessage)
         }
         InterfaceMessage::Disconnect => {
             log!("[APP] Disconnecting BLE...");
-            if let Ok(mut guard) = controller.ble_connection.lock() {
-                if let Some(ref conn) = *guard {
-                    ble::disconnect(conn);
-                }
-                *guard = None;
-            }
-            controller.ble_status = ble::BleStatus::Disconnected;
-            controller.ble_status_receiver = None;
-            controller.snapshot_names_receiver = None;
-            controller.last_sync_time = None;
-            controller.mark_all_unsynced();
+            drop_ble_connection(controller);
         }
 
         InterfaceMessage::Mute(ch, _) => {
@@ -338,6 +489,37 @@ fn update_interface(controller: &mut FLOW8Controller, message: InterfaceMessage)
                 }
             } else {
                 c.phantom_last_click = Some(now);
+            }
+        }
+
+        InterfaceMessage::ChannelNameInput(ch, value) => {
+            let c = &mut controller.channels[ch as usize];
+            c.name_draft = Some(ble_protocol::sanitize_label(&value));
+        }
+        InterfaceMessage::ChannelNameSubmit(ch) => {
+            let c = &mut controller.channels[ch as usize];
+            let Some(name) = c.name_draft.take() else {
+                return;
+            };
+            if name == c.name {
+                return;
+            }
+            let (icon, previous) = (c.name_icon, std::mem::replace(&mut c.name, name.clone()));
+            let result = controller
+                .ble_connection
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|conn| ble::write_channel_label(conn, ch, icon, &name)));
+            match result {
+                Some(Ok(())) => log!("[APP] Channel {} renamed to \"{}\"", ch + 1, name),
+                Some(Err(e)) => {
+                    log_error!("[APP] Renaming channel {} failed: {}", ch + 1, e);
+                    controller.channels[ch as usize].name = previous;
+                }
+                None => {
+                    log_warn!("[APP] No BLE connection for renaming");
+                    controller.channels[ch as usize].name = previous;
+                }
             }
         }
 
@@ -488,21 +670,21 @@ fn update_interface(controller: &mut FLOW8Controller, message: InterfaceMessage)
             if let Some(ref ble_rx) = controller.ble_status_receiver {
                 while let Ok(status) = ble_rx.try_recv() {
                     controller.ble_status = status;
+                    if status == ble::BleStatus::Connected {
+                        // The connect thread has just requested meters.
+                        controller.ble_last_meter_request = Some(std::time::Instant::now());
+                    }
                     log!("[BLE] Status: {}", status);
                 }
             }
 
-            if let Some(ref snap_rx) = controller.snapshot_names_receiver {
-                while let Ok(names) = snap_rx.try_recv() {
-                    log!("[BLE] Received {} snapshot names", names.len());
-                    controller.snapshot_names = names;
-                }
-            }
+            process_ble_packets(controller);
+            maintain_live_link(controller);
 
             if let Some(pending_at) = controller.snapshot_resync_at {
                 if pending_at.elapsed().as_millis() >= SNAPSHOT_RESYNC_DELAY_MS as u128 {
                     controller.snapshot_resync_at = None;
-                    match try_ble_dump_trigger(controller) {
+                    match request_resync(controller) {
                         Some(Ok(_)) => {
                             controller.last_sync_time = Some(std::time::Instant::now());
                             log!("[APP] Post-snapshot resync triggered");
@@ -520,7 +702,7 @@ fn update_interface(controller: &mut FLOW8Controller, message: InterfaceMessage)
                         .map(|t| t.elapsed().as_secs() >= interval_secs)
                         .unwrap_or(true);
                     if should_sync {
-                        match try_ble_dump_trigger(controller) {
+                        match request_resync(controller) {
                             Some(Ok(_)) => {
                                 controller.last_sync_time = Some(std::time::Instant::now());
                                 log!("[APP] Auto-sync triggered");
@@ -549,7 +731,7 @@ fn update_interface(controller: &mut FLOW8Controller, message: InterfaceMessage)
 
         InterfaceMessage::BleRequestDump => {
             controller.sync_last_click = Some(std::time::Instant::now());
-            match try_ble_dump_trigger(controller) {
+            match request_resync(controller) {
                 Some(Ok(_)) => {
                     controller.last_sync_time = Some(std::time::Instant::now());
                     log!("[APP] Dump trigger sent via BLE");

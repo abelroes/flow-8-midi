@@ -29,6 +29,8 @@ Pre-built binaries for **Linux** (x86\_64), **Windows** (x86\_64), and **macOS**
 * **Snapshots page**: Load any of the 15 mixer snapshots or reset to factory defaults.
 * **Settings page**: Theme selection, sync interval configuration, and debug log viewer.
 * **BLE sync**: When connected via Bluetooth, reads the mixer's full state (all parameters, channel names, snapshot names) and reflects it in the UI.
+* **Live updates and meters**: With a live Bluetooth link, changes made on the mixer show up in the app immediately, and level meters are shown for all inputs and the Main bus, plus the headphone volume.
+* **Channel names**: Rename input channels on the mixer from the Mixer page (live Bluetooth link required).
 * **Auto-detection**: Automatically detects the FLOW 8 on startup via USB MIDI.
 * **Cross-platform**: Works on Windows, Linux, and macOS.
 
@@ -110,14 +112,12 @@ This creates a GitHub Release with binaries for Linux, Windows, and macOS attach
 ## Backlog
 
 * **SysEx over BLE**: When Bluetooth is connected, send SysEx parameter changes instead of CC messages for higher precision (eliminates CC↔dB approximation loss).
-* **Bidirectional sync via BLE**: Reflect physical mixer changes (faders, knobs) in the UI in real time using the BLE state stream.
-* **Channel name editing via BLE**: Reverse-engineer the BLE command for writing channel names (possibly via Type 0x06 with an unknown parameter ID, or a new packet type). Currently names are read-only from SysEx dumps.
+* **Meters for Monitor buses**: The mixer meters one output at a time; add a selector to switch the output meters between Main, Monitor 1 and Monitor 2.
 
 ## Disclaimers
 
 * This application is not official. Any damage (to the unit or any peripherals), misuse or act that avoids warranty is not our responsibility. Use it at your own risk.
-* When connected via BLE, the application periodically syncs state from the mixer via SysEx dumps. However, real-time bidirectional sync (reflecting physical fader changes instantly) is not yet supported.
-* On Windows, fetching snapshot names via BLE may fail due to a platform-level BLE subscribe limitation (`"The attribute cannot be written."`). Snapshots still load correctly — only the names are unavailable, so all slots will appear unnamed.
+* Live updates, meters, snapshot names and channel renaming need the mixer's Bluetooth notifications. On Windows these are only delivered when the FLOW 8 is paired with Windows (see the [User Manual](./docs/MANUAL.md#103-live-updates-and-meters)); otherwise the app falls back to periodic state dumps over USB.
 * Current and future implementations are limited by the [FLOW 8 MIDI Implementation](./docs/official%20guide/QSG_BE_0603-AEW_FLOW-8_WW.pdf#page=23).
 * Later, I found [another solution](https://hexler.net/touchosc) for custom control of this unit. Give it a try and use what is best for you!
 
